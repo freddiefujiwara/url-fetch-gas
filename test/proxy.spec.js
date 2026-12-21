@@ -1,10 +1,10 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as Code from '../src/Code.js';
 
 describe('doPost proxy', () => {
   let store;
   beforeEach(() => {
-    store = { TOKEN_PROXY: 'proxy-token' };
+    store = { TOKEN_PROXY: 'proxy-token', TOKEN_READER: 'reader-token', TOKEN_PORTFOLIO: 'portfolio-token' };
     global.PropertiesService = {
       getScriptProperties: () => ({
         getProperty: (name) => store[name] ?? null,
@@ -17,6 +17,15 @@ describe('doPost proxy', () => {
       createTextOutput: vi.fn((text) => ({ text, setMimeType: vi.fn().mockReturnThis() })),
       MimeType: { JSON: 'application/json' }
     };
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-22T05:00:00+09:00'));
+    // Clear any pending counts left by a previous test, then start clean.
+    Code.flushUrlFetchCount_();
+    store = { TOKEN_PROXY: 'proxy-token', TOKEN_READER: 'reader-token', TOKEN_PORTFOLIO: 'portfolio-token' };
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   const post = (body) => JSON.parse(Code.doPost({ postData: { contents: JSON.stringify(body) } }).text);
@@ -61,5 +70,76 @@ describe('doPost proxy', () => {
     const res = post({ token: 'wrong', url: 'https://example.com/' });
     expect(res.ok).toBe(false);
     expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('読み取り用トークンではPOST転送もstats読み出しもできない', () => {
+    global.UrlFetchApp = { fetch: vi.fn() };
+    for (const token of ['reader-token', 'portfolio-token']) {
+      const fwd = post({ token, caller: 'x', url: 'https://example.com/', method: 'post', payload: '{}' });
+      expect(fwd.ok).toBe(false);
+      const stats = post({ token, action: 'urlfetch_stats' });
+      expect(stats.ok).toBe(false);
+      expect(stats.counts).toBeUndefined();
+    }
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('TOKEN_PROXY未設定ならPOST転送は無効', () => {
+    delete store.TOKEN_PROXY;
+    global.UrlFetchApp = { fetch: vi.fn() };
+    const res = post({ token: 'reader-token', url: 'https://example.com/', method: 'post', payload: '{}' });
+    expect(res.ok).toBe(false);
+    const stats = post({ token: 'anything', action: 'urlfetch_stats' });
+    expect(stats.ok).toBe(false);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('転送先はhttpsのみ許可する', () => {
+    global.UrlFetchApp = { fetch: vi.fn() };
+    const res = post({ token: 'proxy-token', caller: 'x', url: 'http://example.com/hook', method: 'post', payload: '{}' });
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/https/);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('専用トークンはGET読み取りには使えない', () => {
+    global.UrlFetchApp = { fetch: vi.fn() };
+    const res = JSON.parse(Code.doGet({
+      parameter: { u: 'https://example.com/', token: 'proxy-token' }
+    }).text);
+    expect(res.error).toMatch(/Unauthorized/);
+    expect(global.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('計測はメモリに貯め、flushでまとめて書く', () => {
+    Code.countUrlFetch_('alarm-gas');
+    Code.countUrlFetch_('alarm-gas');
+    expect(store['urlfetch_count_alarm-gas_2026-12-22']).toBeUndefined();
+    Code.flushUrlFetchCount_();
+    expect(store['urlfetch_count_alarm-gas_2026-12-22']).toBe('2');
+  });
+
+  it('pendingが50件で自動flushする', () => {
+    for (let i = 0; i < 49; i++) Code.countUrlFetch_('ai-gas');
+    expect(store['urlfetch_count_ai-gas_2026-12-22']).toBeUndefined();
+    Code.countUrlFetch_('ai-gas');
+    expect(store['urlfetch_count_ai-gas_2026-12-22']).toBe('50');
+  });
+
+  it('最初のpendingから10秒以上経過した次のfetchでflushする', () => {
+    Code.countUrlFetch_('ai-gas');
+    vi.setSystemTime(new Date('2026-12-22T05:00:09+09:00'));
+    Code.countUrlFetch_('ai-gas');
+    expect(store['urlfetch_count_ai-gas_2026-12-22']).toBeUndefined();
+    vi.setSystemTime(new Date('2026-12-22T05:00:10+09:00'));
+    Code.countUrlFetch_('ai-gas');
+    expect(store['urlfetch_count_ai-gas_2026-12-22']).toBe('3');
+  });
+
+  it('urlfetch_stats読み出し前にpendingをflushする', () => {
+    Code.countUrlFetch_('alarm-gas');
+    const res = post({ token: 'proxy-token', action: 'urlfetch_stats' });
+    expect(res.counts).toEqual({ 'alarm-gas': { '2026-12-22': 1 } });
+    expect(store['urlfetch_count_alarm-gas_2026-12-22']).toBe('1');
   });
 });

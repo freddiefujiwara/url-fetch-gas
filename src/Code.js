@@ -1,9 +1,13 @@
 /**
- * Script property names that hold the accepted client tokens.
- * Each client gets its own token so that one can be rotated or
- * revoked without affecting the other client.
+ * Script property names that hold the accepted read-only client
+ * tokens for the GET fetch. Each client gets its own token so that
+ * one can be rotated or revoked without affecting the other client.
+ * The POST proxy (forwarding and the urlfetch_stats readout) is NOT
+ * open to these tokens: it requires the dedicated TOKEN_PROXY, so a
+ * leaked read token cannot be used to forward arbitrary requests.
  */
-const TOKEN_PROPERTY_NAMES = ['TOKEN_PORTFOLIO', 'TOKEN_READER', 'TOKEN_PROXY'];
+const TOKEN_PROPERTY_NAMES = ['TOKEN_PORTFOLIO', 'TOKEN_READER'];
+const PROXY_TOKEN_PROPERTY_NAME = 'TOKEN_PROXY';
 
 /**
  * Checks whether the given token matches one of the client tokens
@@ -25,6 +29,20 @@ function isAuthorized(token) {
 }
 
 /**
+ * Checks the dedicated POST-proxy token. Fails closed: while
+ * TOKEN_PROXY is unset, POST forwarding (and the stats readout) is
+ * disabled entirely.
+ */
+function isProxyAuthorized(token) {
+  if (!token) {
+    return false;
+  }
+  const expected = PropertiesService.getScriptProperties()
+    .getProperty(PROXY_TOKEN_PROPERTY_NAME);
+  return !!expected && token === expected;
+}
+
+/**
  * Handles GET requests to the web app.
  * Fetches the HTML content of a given URL.
  *
@@ -35,6 +53,14 @@ function isAuthorized(token) {
  * @returns {GoogleAppsScript.Content.TextOutput} JSON response.
  */
 function doGet(e) {
+  try {
+    return doGet_(e);
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function doGet_(e) {
   const result = {
     url: null,
     content: null,
@@ -112,16 +138,51 @@ function urlFetchDayKey_(date) {
 }
 
 /**
- * Counts one UrlFetch call for a caller. Never throws: metering must
- * not break the proxied request. Keys: urlfetch_count_<caller>_<day>.
+ * Counts are buffered in memory for the life of one execution, per
+ * caller and Pacific-time day (key urlfetch_count_<caller>_<day>),
+ * and written to script properties only on flush: when 50 are
+ * pending, when a fetch happens 10+ seconds after the first pending
+ * count, before urlfetch_stats is read, and at the exit of doGet /
+ * doPost (flushUrlFetchCount_ in a finally). A flush is one
+ * getProperty + one setProperty per pending caller/day key.
+ * Metering never throws and never blocks the proxied request;
+ * pending counts that could not be flushed stay in memory and are
+ * retried on a later flush.
  */
+var urlFetchPending_ = {};
+var urlFetchPendingTotal_ = 0;
+var urlFetchPendingSince_ = 0;
+
+function flushUrlFetchCount_() {
+  try {
+    if (urlFetchPendingTotal_ <= 0) return;
+    const props = PropertiesService.getScriptProperties();
+    Object.keys(urlFetchPending_).forEach(function (key) {
+      const n = urlFetchPending_[key];
+      const current = parseInt(props.getProperty(key) || '0', 10) || 0;
+      props.setProperty(key, String(current + n));
+      delete urlFetchPending_[key];
+      urlFetchPendingTotal_ -= n;
+    });
+    urlFetchPendingSince_ = 0;
+  } catch (ignored) {
+    // metering only; keep whatever is still pending and retry on a
+    // later flush, but not on every fetch in between
+    urlFetchPendingSince_ = Date.now();
+  }
+}
+
 function countUrlFetch_(caller) {
   try {
     const safe = String(caller || 'unknown').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40);
-    const props = PropertiesService.getScriptProperties();
     const key = 'urlfetch_count_' + safe + '_' + urlFetchDayKey_();
-    const current = parseInt(props.getProperty(key) || '0', 10) || 0;
-    props.setProperty(key, String(current + 1));
+    const now = Date.now();
+    if (urlFetchPendingTotal_ <= 0) urlFetchPendingSince_ = now;
+    urlFetchPending_[key] = (urlFetchPending_[key] || 0) + 1;
+    urlFetchPendingTotal_ += 1;
+    if (urlFetchPendingTotal_ >= 50 || now - urlFetchPendingSince_ >= 10000) {
+      flushUrlFetchCount_();
+    }
   } catch (ignored) {
     // metering only; ignore
   }
@@ -129,16 +190,25 @@ function countUrlFetch_(caller) {
 
 /**
  * Returns daily counts per caller for the last 14 Pacific days.
+ * Flushes pending counts first; anything that still could not be
+ * flushed is merged in from memory so the readout is not short.
  */
 function urlFetchStats_() {
+  flushUrlFetchCount_();
   const props = PropertiesService.getScriptProperties();
   const all = props.getProperties();
   const counts = {};
-  Object.keys(all).forEach(function (key) {
+  const add = function (key, n) {
     const m = key.match(/^urlfetch_count_(.+)_(\d{4}-\d{2}-\d{2})$/);
     if (!m) return;
     if (!counts[m[1]]) counts[m[1]] = {};
-    counts[m[1]][m[2]] = parseInt(all[key], 10) || 0;
+    counts[m[1]][m[2]] = (counts[m[1]][m[2]] || 0) + n;
+  };
+  Object.keys(all).forEach(function (key) {
+    add(key, parseInt(all[key], 10) || 0);
+  });
+  Object.keys(urlFetchPending_).forEach(function (key) {
+    add(key, urlFetchPending_[key]);
   });
   return counts;
 }
@@ -151,14 +221,25 @@ function urlFetchStats_() {
  * caller can fall back to the spare-account proxy with the same shape.
  * Request JSON: { token, caller, url, method, headers, payload,
  * contentType } or { token, action: 'urlfetch_stats' }.
+ * Only the dedicated TOKEN_PROXY token is accepted here (never the
+ * read-only GET tokens), forwarding targets must be https, and
+ * while TOKEN_PROXY is unset POST forwarding is disabled.
  * Secret headers pass through this proxy; they are never logged or
  * stored here.
  */
 function doPost(e) {
+  try {
+    return doPost_(e);
+  } finally {
+    flushUrlFetchCount_();
+  }
+}
+
+function doPost_(e) {
   const result = { ok: false, status: null, headers: null, content: null, error: null };
   try {
     const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    if (!isAuthorized(body.token)) {
+    if (!isProxyAuthorized(body.token)) {
       throw new Error('Unauthorized.');
     }
     if (body.action === 'urlfetch_stats') {
@@ -174,8 +255,8 @@ function doPost(e) {
       return jsonOutput_(result);
     }
     const url = body.url;
-    if (!url || !/^https?:\/\/.+/i.test(url)) {
-      throw new Error('Invalid URL format. Must start with http:// or https://');
+    if (!url || !/^https:\/\/.+/i.test(url)) {
+      throw new Error('Invalid URL format. Must start with https://');
     }
     const options = {
       method: String(body.method || 'get').toLowerCase(),
@@ -207,5 +288,6 @@ if (typeof exports !== 'undefined') {
   exports.doGet = doGet;
   exports.doPost = doPost;
   exports.countUrlFetch_ = countUrlFetch_;
+  exports.flushUrlFetchCount_ = flushUrlFetchCount_;
   exports.urlFetchStats_ = urlFetchStats_;
 }
