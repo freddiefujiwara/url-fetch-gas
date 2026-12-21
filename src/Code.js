@@ -3,7 +3,7 @@
  * Each client gets its own token so that one can be rotated or
  * revoked without affecting the other client.
  */
-const TOKEN_PROPERTY_NAMES = ['TOKEN_PORTFOLIO', 'TOKEN_READER'];
+const TOKEN_PROPERTY_NAMES = ['TOKEN_PORTFOLIO', 'TOKEN_READER', 'TOKEN_PROXY'];
 
 /**
  * Checks whether the given token matches one of the client tokens
@@ -62,6 +62,7 @@ function doGet(e) {
     }
 
     // 4. Fetch data from the provided URL
+    countUrlFetch_(params.caller || 'unknown');
     const fetchResponse = UrlFetchApp.fetch(url, {
       muteHttpExceptions: true
     });
@@ -101,7 +102,103 @@ function errorMessage_(error) {
   }
 }
 
+
+/**
+ * Pacific-time date key (YYYY-MM-DD) for daily UrlFetch counting.
+ * The daily quota resets at midnight Pacific, so counts use that day.
+ */
+function urlFetchDayKey_(date) {
+  return Utilities.formatDate(date || new Date(), 'America/Los_Angeles', 'yyyy-MM-dd');
+}
+
+/**
+ * Counts one UrlFetch call for a caller. Never throws: metering must
+ * not break the proxied request. Keys: urlfetch_count_<caller>_<day>.
+ */
+function countUrlFetch_(caller) {
+  try {
+    const safe = String(caller || 'unknown').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40);
+    const props = PropertiesService.getScriptProperties();
+    const key = 'urlfetch_count_' + safe + '_' + urlFetchDayKey_();
+    const current = parseInt(props.getProperty(key) || '0', 10) || 0;
+    props.setProperty(key, String(current + 1));
+  } catch (ignored) {
+    // metering only; ignore
+  }
+}
+
+/**
+ * Returns daily counts per caller for the last 14 Pacific days.
+ */
+function urlFetchStats_() {
+  const props = PropertiesService.getScriptProperties();
+  const all = props.getProperties();
+  const counts = {};
+  Object.keys(all).forEach(function (key) {
+    const m = key.match(/^urlfetch_count_(.+)_(\d{4}-\d{2}-\d{2})$/);
+    if (!m) return;
+    if (!counts[m[1]]) counts[m[1]] = {};
+    counts[m[1]][m[2]] = parseInt(all[key], 10) || 0;
+  });
+  return counts;
+}
+
+/**
+ * POST proxy: forwards method/headers/payload to the target URL and
+ * returns { ok, status, headers, content, error }. This is the entry
+ * point other GAS projects use so that (a) consumption is counted per
+ * caller here, and (b) when the main account quota is exhausted the
+ * caller can fall back to the spare-account proxy with the same shape.
+ * Request JSON: { token, caller, url, method, headers, payload,
+ * contentType } or { token, action: 'urlfetch_stats' }.
+ * Secret headers pass through this proxy; they are never logged or
+ * stored here.
+ */
+function doPost(e) {
+  const result = { ok: false, status: null, headers: null, content: null, error: null };
+  try {
+    const body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    if (!isAuthorized(body.token)) {
+      throw new Error('Unauthorized.');
+    }
+    if (body.action === 'urlfetch_stats') {
+      result.ok = true;
+      result.counts = urlFetchStats_();
+      return jsonOutput_(result);
+    }
+    const url = body.url;
+    if (!url || !/^https?:\/\/.+/i.test(url)) {
+      throw new Error('Invalid URL format. Must start with http:// or https://');
+    }
+    const options = {
+      method: String(body.method || 'get').toLowerCase(),
+      muteHttpExceptions: true,
+      followRedirects: body.followRedirects !== false
+    };
+    if (body.headers) options.headers = body.headers;
+    if (body.payload !== undefined && body.payload !== null) options.payload = body.payload;
+    if (body.contentType) options.contentType = body.contentType;
+    countUrlFetch_(body.caller || 'unknown');
+    const response = UrlFetchApp.fetch(url, options);
+    result.status = response.getResponseCode();
+    result.headers = response.getAllHeaders ? response.getAllHeaders() : null;
+    result.content = response.getContentText();
+    result.ok = result.status >= 200 && result.status < 300;
+  } catch (error) {
+    result.error = errorMessage_(error);
+  }
+  return jsonOutput_(result);
+}
+
+function jsonOutput_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
 // Export for testing in Node.js environment
 if (typeof exports !== 'undefined') {
   exports.doGet = doGet;
+  exports.doPost = doPost;
+  exports.countUrlFetch_ = countUrlFetch_;
+  exports.urlFetchStats_ = urlFetchStats_;
 }
