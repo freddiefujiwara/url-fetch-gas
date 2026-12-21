@@ -8,6 +8,15 @@
  */
 const TOKEN_PROPERTY_NAMES = ['TOKEN_PORTFOLIO', 'TOKEN_READER'];
 const PROXY_TOKEN_PROPERTY_NAME = 'TOKEN_PROXY';
+/**
+ * Script property holding the comma-separated hostnames the POST
+ * proxy may forward to (exact hostnames, plus '*.example.com' for
+ * subdomains of example.com; the apex itself needs its own entry).
+ * While it is unset or empty, POST forwarding is disabled entirely
+ * (fail closed): a dedicated proxy token alone must not turn this
+ * endpoint into an open forwarder to arbitrary HTTPS hosts.
+ */
+const PROXY_ALLOWED_HOSTS_PROPERTY_NAME = 'PROXY_ALLOWED_HOSTS';
 
 /**
  * Checks whether the given token matches one of the client tokens
@@ -56,7 +65,7 @@ function doGet(e) {
   try {
     return doGet_(e);
   } finally {
-    flushUrlFetchCount_();
+    flushUrlFetchCountAtExit_();
   }
 }
 
@@ -142,34 +151,93 @@ function urlFetchDayKey_(date) {
  * caller and Pacific-time day (key urlfetch_count_<caller>_<day>),
  * and written to script properties only on flush: when 50 are
  * pending, when a fetch happens 10+ seconds after the first pending
- * count, before urlfetch_stats is read, and at the exit of doGet /
- * doPost (flushUrlFetchCount_ in a finally). A flush is one
- * getProperty + one setProperty per pending caller/day key.
- * Metering never throws and never blocks the proxied request;
- * pending counts that could not be flushed stay in memory and are
- * retried on a later flush.
+ * count AND at least 20 are pending, before urlfetch_stats is read
+ * (regardless of the pending count), and at the exit of doGet /
+ * doPost only when at least 20 are pending
+ * (flushUrlFetchCountAtExit_ in a finally). A flush is one
+ * getProperty + one setProperty per pending caller/day key, under
+ * the script lock so concurrent executions cannot overwrite each
+ * other's increment; if the lock cannot be taken quickly the
+ * pending counts are discarded instead of blocking.
+ * Best-effort undercounting is accepted by design: an execution
+ * that fetched fewer than 20 times writes nothing at exit (its
+ * counts are discarded, so small executions cause no Properties
+ * read/write at all), and lock contention discards counts too. The
+ * meter reports a lower bound, never an exact total. Metering
+ * never throws and never blocks the proxied request; pending
+ * counts that could not be flushed for other reasons stay in
+ * memory and are retried on a later flush.
  */
 var urlFetchPending_ = {};
 var urlFetchPendingTotal_ = 0;
 var urlFetchPendingSince_ = 0;
 
+function discardUrlFetchPending_() {
+  urlFetchPending_ = {};
+  urlFetchPendingTotal_ = 0;
+  urlFetchPendingSince_ = 0;
+}
+
 function flushUrlFetchCount_() {
+  var lock = null;
+  var locked = false;
   try {
     if (urlFetchPendingTotal_ <= 0) return;
-    const props = PropertiesService.getScriptProperties();
-    Object.keys(urlFetchPending_).forEach(function (key) {
-      const n = urlFetchPending_[key];
-      const current = parseInt(props.getProperty(key) || '0', 10) || 0;
-      props.setProperty(key, String(current + n));
-      delete urlFetchPending_[key];
-      urlFetchPendingTotal_ -= n;
-    });
-    urlFetchPendingSince_ = 0;
+    // Serialize the get+set below across concurrent executions so
+    // increments cannot overwrite each other. Short tryLock only:
+    // metering must not block the proxied request, so on contention
+    // the pending counts are discarded (best-effort undercount).
+    // Where LockService is unavailable (unit tests), flush unlocked.
+    try {
+      if (typeof LockService !== 'undefined' && LockService
+          && typeof LockService.getScriptLock === 'function') {
+        lock = LockService.getScriptLock();
+        if (lock && typeof lock.tryLock === 'function') {
+          if (!lock.tryLock(1000)) {
+            discardUrlFetchPending_();
+            return;
+          }
+          locked = true;
+        }
+      }
+    } catch (ignored) { lock = null; locked = false; }
+    try {
+      const props = PropertiesService.getScriptProperties();
+      Object.keys(urlFetchPending_).forEach(function (key) {
+        const n = urlFetchPending_[key];
+        const current = parseInt(props.getProperty(key) || '0', 10) || 0;
+        props.setProperty(key, String(current + n));
+        delete urlFetchPending_[key];
+        urlFetchPendingTotal_ -= n;
+      });
+      urlFetchPendingSince_ = 0;
+    } finally {
+      if (locked && lock && typeof lock.releaseLock === 'function') {
+        try { lock.releaseLock(); } catch (ignored) { /* ignore */ }
+      }
+    }
   } catch (ignored) {
     // metering only; keep whatever is still pending and retry on a
     // later flush, but not on every fetch in between
     urlFetchPendingSince_ = Date.now();
   }
+}
+
+/**
+ * Entry-point exit flush: only 20+ pending counts are worth a
+ * Properties read/write. Fewer are discarded, so an execution that
+ * fetched once (or a handful of times) touches Properties not at
+ * all for metering. Best-effort undercount by design (see above);
+ * urlfetch_stats still flushes regardless of the count.
+ */
+function flushUrlFetchCountAtExit_() {
+  try {
+    if (urlFetchPendingTotal_ < 20) {
+      discardUrlFetchPending_();
+      return;
+    }
+  } catch (ignored) { /* fall through to the flush below */ }
+  flushUrlFetchCount_();
 }
 
 function countUrlFetch_(caller) {
@@ -180,7 +248,8 @@ function countUrlFetch_(caller) {
     if (urlFetchPendingTotal_ <= 0) urlFetchPendingSince_ = now;
     urlFetchPending_[key] = (urlFetchPending_[key] || 0) + 1;
     urlFetchPendingTotal_ += 1;
-    if (urlFetchPendingTotal_ >= 50 || now - urlFetchPendingSince_ >= 10000) {
+    if (urlFetchPendingTotal_ >= 50
+        || (urlFetchPendingTotal_ >= 20 && now - urlFetchPendingSince_ >= 10000)) {
       flushUrlFetchCount_();
     }
   } catch (ignored) {
@@ -214,6 +283,74 @@ function urlFetchStats_() {
 }
 
 /**
+ * Extracts the lowercase hostname from an https URL, or null when
+ * the authority is not a plain hostname[:port]. Userinfo, percent
+ * escapes, backslashes, whitespace and non-ASCII hosts are refused
+ * (use the punycode form in the allowlist) so the host checked
+ * here is the host UrlFetchApp will actually connect to.
+ */
+function proxyTargetHost_(url) {
+  if (typeof url !== 'string' || /[\\\s\u0000-\u001f\u007f]/.test(url)) {
+    return null;
+  }
+  const m = /^https:\/\/([^/?#]+)/i.exec(url);
+  if (!m) return null;
+  const authority = m[1];
+  if (authority.indexOf('@') !== -1 || authority.indexOf('%') !== -1) {
+    return null;
+  }
+  let host = authority;
+  if (host.charAt(0) === '[') {
+    // IPv6 literal: [::1] or [::1]:443. Only an exact allowlist
+    // entry can match it.
+    const close = host.indexOf(']');
+    if (close === -1) return null;
+    const rest = host.slice(close + 1);
+    if (rest !== '' && !/^:\d+$/.test(rest)) return null;
+    host = host.slice(1, close).toLowerCase();
+    return /^[0-9a-f:]+$/.test(host) ? host : null;
+  }
+  const colon = host.indexOf(':');
+  if (colon !== -1) {
+    if (!/^\d+$/.test(host.slice(colon + 1))) return null;
+    host = host.slice(0, colon);
+  }
+  host = host.toLowerCase().replace(/\.$/, '');
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/.test(host)) {
+    return null;
+  }
+  return host;
+}
+
+/**
+ * Whether `host` (already normalized by proxyTargetHost_) is on
+ * the PROXY_ALLOWED_HOSTS allowlist: comma-separated exact
+ * hostnames, where an entry '*.example.com' matches subdomains of
+ * example.com at any depth but not example.com itself. An unset or
+ * empty property allows nothing (fail closed).
+ */
+function isProxyHostAllowed_(host) {
+  let raw = null;
+  try {
+    raw = PropertiesService.getScriptProperties()
+      .getProperty(PROXY_ALLOWED_HOSTS_PROPERTY_NAME);
+  } catch (ignored) {
+    return false;
+  }
+  if (!raw) return false;
+  return String(raw).split(',').some(function (entry) {
+    const pattern = entry.trim().toLowerCase().replace(/\.$/, '');
+    if (!pattern) return false;
+    if (pattern.indexOf('*.') === 0) {
+      const suffix = pattern.slice(1); // '.example.com'
+      return host.length > suffix.length
+        && host.slice(host.length - suffix.length) === suffix;
+    }
+    return host === pattern;
+  });
+}
+
+/**
  * POST proxy: forwards method/headers/payload to the target URL and
  * returns { ok, status, headers, content, error }. This is the entry
  * point other GAS projects use so that (a) consumption is counted per
@@ -222,8 +359,15 @@ function urlFetchStats_() {
  * Request JSON: { token, caller, url, method, headers, payload,
  * contentType } or { token, action: 'urlfetch_stats' }.
  * Only the dedicated TOKEN_PROXY token is accepted here (never the
- * read-only GET tokens), forwarding targets must be https, and
- * while TOKEN_PROXY is unset POST forwarding is disabled.
+ * read-only GET tokens), forwarding targets must be https AND on
+ * the PROXY_ALLOWED_HOSTS allowlist, and while TOKEN_PROXY or the
+ * allowlist is unset POST forwarding is disabled (fail closed).
+ * Redirects are never followed (followRedirects: false, whatever
+ * the caller asks): a 3xx response is returned as-is (status,
+ * headers including Location, content; ok stays false as for any
+ * non-2xx) so a redirect cannot smuggle the request to a host
+ * outside the allowlist. The caller decides what to do with a 3xx
+ * and must not blindly retry a non-idempotent request.
  * Secret headers pass through this proxy; they are never logged or
  * stored here.
  */
@@ -231,7 +375,7 @@ function doPost(e) {
   try {
     return doPost_(e);
   } finally {
-    flushUrlFetchCount_();
+    flushUrlFetchCountAtExit_();
   }
 }
 
@@ -258,10 +402,17 @@ function doPost_(e) {
     if (!url || !/^https:\/\/.+/i.test(url)) {
       throw new Error('Invalid URL format. Must start with https://');
     }
+    const targetHost = proxyTargetHost_(url);
+    if (!targetHost || !isProxyHostAllowed_(targetHost)) {
+      throw new Error('Proxy target host is not allowed.');
+    }
     const options = {
       method: String(body.method || 'get').toLowerCase(),
       muteHttpExceptions: true,
-      followRedirects: body.followRedirects !== false
+      // Never follow redirects: the allowlist check above covers
+      // only this first hop, so a followed redirect could reach a
+      // host outside PROXY_ALLOWED_HOSTS. 3xx is returned as-is.
+      followRedirects: false
     };
     if (body.headers) options.headers = body.headers;
     if (body.payload !== undefined && body.payload !== null) options.payload = body.payload;
@@ -289,5 +440,8 @@ if (typeof exports !== 'undefined') {
   exports.doPost = doPost;
   exports.countUrlFetch_ = countUrlFetch_;
   exports.flushUrlFetchCount_ = flushUrlFetchCount_;
+  exports.flushUrlFetchCountAtExit_ = flushUrlFetchCountAtExit_;
+  exports.proxyTargetHost_ = proxyTargetHost_;
+  exports.isProxyHostAllowed_ = isProxyHostAllowed_;
   exports.urlFetchStats_ = urlFetchStats_;
 }

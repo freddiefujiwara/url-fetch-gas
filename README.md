@@ -63,6 +63,18 @@ npm test
 
 ## Code Explanation
 
+- `doPost(e)`: POST proxy for other GAS projects. It requires the
+  dedicated `TOKEN_PROXY` script property (the read-only GET tokens
+  are refused) and forwards only to https hosts listed in the
+  `PROXY_ALLOWED_HOSTS` script property: comma-separated exact
+  hostnames, where `*.example.com` matches subdomains of
+  `example.com` but not the apex itself. While either property is
+  unset, POST forwarding is disabled (fail closed). Redirects are
+  never followed: a 3xx response is returned as-is (status, headers
+  including `Location`, content), so callers must handle it
+  themselves and must not blindly retry non-idempotent requests.
+  `{ token, action: 'urlfetch_stats' }` returns the per-caller
+  daily UrlFetch counts instead of forwarding.
 - `doGet(e)`: The entry point for GET requests.
 - URL Validation: Ensures the `u` parameter is present and correctly formatted.
 - `UrlFetchApp`: Used to fetch external data.
