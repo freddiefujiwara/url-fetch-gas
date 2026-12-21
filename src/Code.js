@@ -152,18 +152,23 @@ function urlFetchDayKey_(date) {
  * and written to script properties only on flush: when 50 are
  * pending, when a fetch happens 10+ seconds after the first pending
  * count AND at least 20 are pending, before urlfetch_stats is read
- * (regardless of the pending count), and at the exit of doGet /
- * doPost only when at least 20 are pending
- * (flushUrlFetchCountAtExit_ in a finally). A flush is one
+ * (regardless of the pending count), and always at the exit of
+ * doGet / doPost when at least 1 is pending
+ * (flushUrlFetchCountAtExit_ in a finally). The exit threshold is
+ * 1, not 20: this proxy normally performs exactly one fetch per
+ * request, so discarding pending < 20 at exit would drop normal
+ * usage from the aggregate entirely and make it impossible to
+ * judge proximity to the daily quota. Always flushing at exit
+ * costs one extra Properties get+set per request, which is
+ * acceptable because normal proxy volume is small and aggregate
+ * accuracy is the whole point of this meter. A flush is one
  * getProperty + one setProperty per pending caller/day key, under
  * the script lock so concurrent executions cannot overwrite each
  * other's increment; if the lock cannot be taken quickly the
  * pending counts are discarded instead of blocking.
- * Best-effort undercounting is accepted by design: an execution
- * that fetched fewer than 20 times writes nothing at exit (its
- * counts are discarded, so small executions cause no Properties
- * read/write at all), and lock contention discards counts too. The
- * meter reports a lower bound, never an exact total. Metering
+ * Best-effort undercounting is still accepted by design for lock
+ * contention (discarded counts), so the meter reports a lower
+ * bound, never an exact total. Metering
  * never throws and never blocks the proxied request; pending
  * counts that could not be flushed for other reasons stay in
  * memory and are retried on a later flush.
@@ -224,19 +229,16 @@ function flushUrlFetchCount_() {
 }
 
 /**
- * Entry-point exit flush: only 20+ pending counts are worth a
- * Properties read/write. Fewer are discarded, so an execution that
- * fetched once (or a handful of times) touches Properties not at
- * all for metering. Best-effort undercount by design (see above);
- * urlfetch_stats still flushes regardless of the count.
+ * Entry-point exit flush: threshold 1 (always flush). This proxy
+ * normally fetches exactly once per request, so any higher exit
+ * threshold would discard normal usage and the aggregate could
+ * never show proximity to the daily quota. The extra Properties
+ * get+set per request is acceptable: normal volume is small and
+ * aggregate accuracy is the purpose of the meter. Lock contention
+ * still discards pending counts (best-effort undercount, see
+ * above); with nothing pending the flush is a no-op.
  */
 function flushUrlFetchCountAtExit_() {
-  try {
-    if (urlFetchPendingTotal_ < 20) {
-      discardUrlFetchPending_();
-      return;
-    }
-  } catch (ignored) { /* fall through to the flush below */ }
   flushUrlFetchCount_();
 }
 

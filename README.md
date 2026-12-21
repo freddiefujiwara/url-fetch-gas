@@ -74,7 +74,12 @@ npm test
   including `Location`, content), so callers must handle it
   themselves and must not blindly retry non-idempotent requests.
   `{ token, action: 'urlfetch_stats' }` returns the per-caller
-  daily UrlFetch counts instead of forwarding.
+  daily UrlFetch counts instead of forwarding. Counts are flushed
+  to script properties at the exit of every request (threshold 1):
+  the proxy normally fetches once per request, so a higher exit
+  threshold would drop normal usage from the aggregate; the extra
+  Properties read/write per request is acceptable at normal volume
+  because aggregate accuracy is the point of the meter.
 - `doGet(e)`: The entry point for GET requests.
 - URL Validation: Ensures the `u` parameter is present and correctly formatted.
 - `UrlFetchApp`: Used to fetch external data.

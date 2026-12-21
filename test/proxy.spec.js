@@ -51,9 +51,10 @@ describe('doPost proxy', () => {
       method: 'post', headers: { Authorization: 'Bearer x' }, payload: '{"a":1}'
     }));
     expect(global.UrlFetchApp.fetch.mock.calls[0][1].followRedirects).toBe(false);
-    // A single proxied fetch is below the exit-flush threshold:
-    // discarded at doPost exit, no Properties write for metering.
-    expect(store['urlfetch_count_alarm-gas_2026-12-22']).toBeUndefined();
+    // Exit flush threshold is 1 (always flush): the normal shape
+    // of one proxied fetch per request must land in the aggregate,
+    // otherwise normal usage would never be counted.
+    expect(store['urlfetch_count_alarm-gas_2026-12-22']).toBe('1');
   });
 
   it('urlfetch_statsで呼び出し元別・日別の件数を返す', () => {
@@ -216,13 +217,17 @@ describe('doPost proxy', () => {
     expect(store['urlfetch_count_ai-gas_2026-12-22']).toBe('20');
   });
 
-  it('出口flushは20件未満を捨て、20件以上を書く', () => {
-    Code.countUrlFetch_('ai-gas');
+  it('出口flushは閾値1で常時書き、pending無しでは何もしない', () => {
+    // pending無しの出口flushはno-op
     Code.flushUrlFetchCountAtExit_();
     expect(store['urlfetch_count_ai-gas_2026-12-22']).toBeUndefined();
+    // 1件（proxyの通常形）でも捨てずに書く
+    Code.countUrlFetch_('ai-gas');
+    Code.flushUrlFetchCountAtExit_();
+    expect(store['urlfetch_count_ai-gas_2026-12-22']).toBe('1');
     for (let i = 0; i < 20; i++) Code.countUrlFetch_('ai-gas');
     Code.flushUrlFetchCountAtExit_();
-    expect(store['urlfetch_count_ai-gas_2026-12-22']).toBe('20');
+    expect(store['urlfetch_count_ai-gas_2026-12-22']).toBe('21');
   });
 
   it('flushはスクリプトロックを取り、解放する', () => {
