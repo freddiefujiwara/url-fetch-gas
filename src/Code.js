@@ -166,7 +166,7 @@ function doPost(e) {
       // so clients can poll it to decide on fallback by threshold.
       result.ok = true;
       result.counts = urlFetchStats_();
-      result.today = urlFetchPacificDate_();
+      result.today = urlFetchDayKey_();
       result.todayTotal = Object.keys(result.counts).reduce(function (sum, caller) {
         return sum + (result.counts[caller][result.today] || 0);
       }, 0);
