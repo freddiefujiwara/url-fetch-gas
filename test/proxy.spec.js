@@ -48,6 +48,8 @@ describe('doPost proxy', () => {
     store['urlfetch_count_ai-gas_2026-12-22'] = '5';
     const res = post({ token: 'proxy-token', action: 'urlfetch_stats' });
     expect(res.ok).toBe(true);
+    expect(res.todayTotal).toBe(8);
+    expect(res.dailyLimit).toBe(20000);
     expect(res.counts).toEqual({
       'alarm-gas': { '2026-12-22': 3 },
       'ai-gas': { '2026-12-22': 5 }

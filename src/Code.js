@@ -162,8 +162,15 @@ function doPost(e) {
       throw new Error('Unauthorized.');
     }
     if (body.action === 'urlfetch_stats') {
+      // Reading the aggregate only; this API itself uses no UrlFetch,
+      // so clients can poll it to decide on fallback by threshold.
       result.ok = true;
       result.counts = urlFetchStats_();
+      result.today = urlFetchPacificDate_();
+      result.todayTotal = Object.keys(result.counts).reduce(function (sum, caller) {
+        return sum + (result.counts[caller][result.today] || 0);
+      }, 0);
+      result.dailyLimit = 20000;
       return jsonOutput_(result);
     }
     const url = body.url;
